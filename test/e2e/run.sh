@@ -179,7 +179,7 @@ fi
 
 if [[ "${MODE}" == "external-dns" ]]; then
   # renovate: datasource=helm depName=external-dns registryUrl=https://kubernetes-sigs.github.io/external-dns/
-  readonly EXTERNAL_DNS_CHART_VERSION="1.23.0"
+  readonly EXTERNAL_DNS_CHART_VERSION="1.24.0"
   helm --kube-context "${CTX}" repo add external-dns https://kubernetes-sigs.github.io/external-dns/ >/dev/null 2>&1 || true
   helm --kube-context "${CTX}" repo update external-dns >/dev/null
 
@@ -455,7 +455,7 @@ log "running in-cluster DNS + curl checks for both Ingress and Gateway-API paths
 # conditions on a CI runner.
 kubectl --context "${CTX}" --namespace hairpin-test delete pod dnscheck --ignore-not-found >/dev/null 2>&1 || true
 kubectl --context "${CTX}" --namespace hairpin-test run dnscheck \
-  --image=ghcr.io/nicolaka/netshoot:v0.16 --restart=Never \
+  --image=ghcr.io/nicolaka/netshoot:v0.17 --restart=Never \
   --command -- bash -c "
     set -e
     proxy_ip='${PROXY_IP}'
