@@ -13,7 +13,6 @@
     "**/vendor/**"
   ],
   "rangeStrategy": "pin",
-  "automergeStrategy": "squash",
   "lockFileMaintenance": {
     "enabled": true,
     "schedule": [
