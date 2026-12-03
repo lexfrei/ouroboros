@@ -9,6 +9,7 @@ import (
 	"github.com/cockroachdb/errors"
 	"golang.org/x/sync/errgroup"
 	networkingv1 "k8s.io/api/networking/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/client-go/informers"
@@ -33,6 +34,8 @@ const DefaultResyncPeriod = 30 * time.Second
 const (
 	queueKey  = "reconcile"
 	queueName = "ouroboros"
+
+	grpcRoutesResource = "grpcroutes"
 )
 
 // ReconcileFunc applies a desired hostname set somewhere (CoreDNS ConfigMap,
@@ -57,12 +60,13 @@ type Options struct {
 	IngressClass string
 
 	// GatewayClass, when non-empty, restricts hostname extraction to
-	// Gateways whose spec.gatewayClassName matches it, and to HTTPRoutes
-	// attached (via parentRefs) to one of the surviving Gateways.
+	// Gateways whose spec.gatewayClassName matches it, and to HTTPRoutes and
+	// GRPCRoutes attached (via parentRefs) to one of the surviving Gateways.
 	GatewayClass string
 }
 
-// Controller watches Ingress resources (and optionally Gateway+HTTPRoute) and
+// Controller watches Ingress resources (and optionally Gateway, HTTPRoute and
+// GRPCRoute) and
 // fans every event into a single rate-limited workqueue key so reconcile
 // calls coalesce naturally.
 type Controller struct {
@@ -122,7 +126,7 @@ func (c *Controller) Run(ctx context.Context) error {
 		return regErr
 	}
 
-	gatewayFactory, gwErr := c.registerGatewayInformers(handler, &state)
+	gatewayFactory, gwErr := c.registerGatewayInformers(ctx, handler, &state)
 	if gwErr != nil {
 		return gwErr
 	}
@@ -168,21 +172,30 @@ func describeObj(obj any) string {
 
 func (c *Controller) registerCoreInformer(handler cache.ResourceEventHandler) (informers.SharedInformerFactory, listerState, error) {
 	factory := informers.NewSharedInformerFactory(c.opts.Core, c.opts.ResyncPeriod)
-	ingressInformer := factory.Networking().V1().Ingresses().Informer()
-
 	state := listerState{ingress: factory.Networking().V1().Ingresses().Lister()}
 
-	_, err := ingressInformer.AddEventHandler(handler)
+	err := c.registerInformer(factory.Networking().V1().Ingresses().Informer(), handler, "Ingress")
 	if err != nil {
-		return nil, listerState{}, errors.Wrap(err, "register ingress handler")
-	}
-
-	errSet := ingressInformer.SetWatchErrorHandler(c.watchErrorHandler("Ingress"))
-	if errSet != nil {
-		return nil, listerState{}, errors.Wrap(errSet, "set ingress watch error handler")
+		return nil, listerState{}, err
 	}
 
 	return factory, state, nil
+}
+
+// registerInformer attaches the shared event handler and the Warn-logging
+// watch error handler to one informer.
+func (c *Controller) registerInformer(informer cache.SharedIndexInformer, handler cache.ResourceEventHandler, kind string) error {
+	_, err := informer.AddEventHandler(handler)
+	if err != nil {
+		return errors.Wrapf(err, "register %s handler", kind)
+	}
+
+	err = informer.SetWatchErrorHandler(c.watchErrorHandler(kind))
+	if err != nil {
+		return errors.Wrapf(err, "set %s watch error handler", kind)
+	}
+
+	return nil
 }
 
 // watchErrorHandler returns a cache.WatchErrorHandler that surfaces every
@@ -199,6 +212,7 @@ func (c *Controller) watchErrorHandler(kind string) cache.WatchErrorHandler {
 }
 
 func (c *Controller) registerGatewayInformers(
+	ctx context.Context,
 	handler cache.ResourceEventHandler,
 	state *listerState,
 ) (gatewayinformers.SharedInformerFactory, error) {
@@ -207,34 +221,66 @@ func (c *Controller) registerGatewayInformers(
 	}
 
 	factory := gatewayinformers.NewSharedInformerFactory(c.opts.Gateway, c.opts.ResyncPeriod)
+	gatewayV1 := factory.Gateway().V1()
 
-	gwInformer := factory.Gateway().V1().Gateways().Informer()
-	state.gateway = factory.Gateway().V1().Gateways().Lister()
+	state.gateway = gatewayV1.Gateways().Lister()
 
-	_, err := gwInformer.AddEventHandler(handler)
+	err := c.registerInformer(gatewayV1.Gateways().Informer(), handler, "Gateway")
 	if err != nil {
-		return nil, errors.Wrap(err, "register gateway handler")
+		return nil, err
 	}
 
-	errSetGW := gwInformer.SetWatchErrorHandler(c.watchErrorHandler("Gateway"))
-	if errSetGW != nil {
-		return nil, errors.Wrap(errSetGW, "set gateway watch error handler")
-	}
+	state.route = gatewayV1.HTTPRoutes().Lister()
 
-	rtInformer := factory.Gateway().V1().HTTPRoutes().Informer()
-	state.route = factory.Gateway().V1().HTTPRoutes().Lister()
-
-	_, err = rtInformer.AddEventHandler(handler)
+	err = c.registerInformer(gatewayV1.HTTPRoutes().Informer(), handler, "HTTPRoute")
 	if err != nil {
-		return nil, errors.Wrap(err, "register httproute handler")
+		return nil, err
 	}
 
-	errSetRT := rtInformer.SetWatchErrorHandler(c.watchErrorHandler("HTTPRoute"))
-	if errSetRT != nil {
-		return nil, errors.Wrap(errSetRT, "set httproute watch error handler")
+	served, err := c.grpcRoutesServed(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	if !served {
+		return factory, nil
+	}
+
+	state.grpcRoute = gatewayV1.GRPCRoutes().Lister()
+
+	err = c.registerInformer(gatewayV1.GRPCRoutes().Informer(), handler, "GRPCRoute")
+	if err != nil {
+		return nil, err
 	}
 
 	return factory, nil
+}
+
+// grpcRoutesServed reports whether the apiserver serves GRPCRoute v1.
+// Clusters running Gateway API CRDs older than v1.1 lack it, and an informer
+// for an unserved resource would block the cache sync forever, taking
+// Ingress and HTTPRoute hairpinning down with it.
+func (c *Controller) grpcRoutesServed(ctx context.Context) (bool, error) {
+	groupVersion := gatewayv1.GroupVersion.String()
+
+	list, err := c.opts.Gateway.Discovery().ServerResourcesForGroupVersionWithContext(ctx, groupVersion)
+	if err != nil && !apierrors.IsNotFound(err) {
+		return false, errors.Wrapf(err, "discover %s resources", groupVersion)
+	}
+
+	if list != nil {
+		for index := range list.APIResources {
+			if list.APIResources[index].Name == grpcRoutesResource {
+				return true, nil
+			}
+		}
+	}
+
+	c.log.Warn("GRPCRoute is not served by the apiserver; its hostnames are ignored until the controller restarts",
+		"resource", grpcRoutesResource,
+		"groupVersion", groupVersion)
+
+	return false, nil
 }
 
 func (c *Controller) runWorkers(
@@ -290,22 +336,23 @@ func (c *Controller) worker(
 }
 
 func (c *Controller) reconcileOnce(ctx context.Context, state *listerState) error {
-	ingresses, gateways, routes, listErr := listAll(state)
+	objs, listErr := listAll(state)
 	if listErr != nil {
 		return listErr
 	}
 
 	c.log.Debug("reconcile starting",
-		"ingressesSeen", len(ingresses),
-		"gatewaysSeen", len(gateways),
-		"routesSeen", len(routes))
+		"ingressesSeen", len(objs.ingresses),
+		"gatewaysSeen", len(objs.gateways),
+		"routesSeen", len(objs.routes),
+		"grpcRoutesSeen", len(objs.grpcRoutes))
 
-	ingresses = FilterIngresses(ingresses, c.opts.IngressClass)
-	gateways = FilterGateways(gateways, c.opts.GatewayClass)
+	ingresses := FilterIngresses(objs.ingresses, c.opts.IngressClass)
+	gateways := FilterGateways(objs.gateways, c.opts.GatewayClass)
 
-	// Always go through FilterHTTPRoutes so the public API has one
+	// Always go through the route filters so the public API has one
 	// reachable contract. When no GatewayClass filter is set, pass nil
-	// survivors and the function pass-throughs every non-nil route —
+	// survivors and the functions pass-through every non-nil route —
 	// preserves v0.1/v0.2 behaviour for clusters with a single class
 	// without leaving an untested branch in the package.
 	var survivors []*gatewayv1.Gateway
@@ -313,9 +360,10 @@ func (c *Controller) reconcileOnce(ctx context.Context, state *listerState) erro
 		survivors = gateways
 	}
 
-	routes = FilterHTTPRoutes(routes, survivors)
+	routes := FilterHTTPRoutes(objs.routes, survivors)
+	grpcRoutes := FilterGRPCRoutes(objs.grpcRoutes, survivors)
 
-	hosts := ExtractHostnames(ingresses, gateways, routes, nil)
+	hosts := ExtractHostnames(ingresses, gateways, routes, grpcRoutes)
 
 	c.log.Debug("reconcile applying", "hosts", len(hosts))
 
@@ -327,45 +375,50 @@ func (c *Controller) reconcileOnce(ctx context.Context, state *listerState) erro
 	return nil
 }
 
-// listAll fans out List() across the three lister kinds the controller
-// watches and returns the raw, unfiltered slices. Hoisted out of
-// reconcileOnce so the latter stays inside funlen's ceiling and the
-// per-resource error handling lives in one place rather than three.
-func listAll(state *listerState) (
-	[]*networkingv1.Ingress,
-	[]*gatewayv1.Gateway,
-	[]*gatewayv1.HTTPRoute,
-	error,
-) {
-	ingresses, listErr := state.ingress.List(labels.Everything())
-	if listErr != nil {
-		return nil, nil, nil, errors.Wrap(listErr, "list ingresses")
-	}
+// listedObjects holds the raw, unfiltered lister output for one reconcile.
+type listedObjects struct {
+	ingresses  []*networkingv1.Ingress
+	gateways   []*gatewayv1.Gateway
+	routes     []*gatewayv1.HTTPRoute
+	grpcRoutes []*gatewayv1.GRPCRoute
+}
 
+// listAll fans out List() across the lister kinds the controller watches.
+// Hoisted out of reconcileOnce so the latter stays inside funlen's ceiling
+// and the per-resource error handling lives in one place.
+func listAll(state *listerState) (listedObjects, error) {
 	var (
-		gateways []*gatewayv1.Gateway
-		routes   []*gatewayv1.HTTPRoute
+		objs listedObjects
+		err  error
 	)
 
-	if state.gateway != nil {
-		gws, err := state.gateway.List(labels.Everything())
-		if err != nil {
-			return nil, nil, nil, errors.Wrap(err, "list gateways")
-		}
+	objs.ingresses, err = state.ingress.List(labels.Everything())
+	if err != nil {
+		return listedObjects{}, errors.Wrap(err, "list ingresses")
+	}
 
-		gateways = gws
+	if state.gateway != nil {
+		objs.gateways, err = state.gateway.List(labels.Everything())
+		if err != nil {
+			return listedObjects{}, errors.Wrap(err, "list gateways")
+		}
 	}
 
 	if state.route != nil {
-		rts, err := state.route.List(labels.Everything())
+		objs.routes, err = state.route.List(labels.Everything())
 		if err != nil {
-			return nil, nil, nil, errors.Wrap(err, "list httproutes")
+			return listedObjects{}, errors.Wrap(err, "list httproutes")
 		}
-
-		routes = rts
 	}
 
-	return ingresses, gateways, routes, nil
+	if state.grpcRoute != nil {
+		objs.grpcRoutes, err = state.grpcRoute.List(labels.Everything())
+		if err != nil {
+			return listedObjects{}, errors.Wrap(err, "list grpcroutes")
+		}
+	}
+
+	return objs, nil
 }
 
 func waitForSync(
