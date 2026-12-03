@@ -74,6 +74,8 @@ const (
 	testGatewayProxy        = "gw-proxy"
 	testPlainListener       = "plain"
 	testObjectName          = "test"
+	testRouteKept           = "kept"
+	testHostGRPC            = "grpc.example.com"
 )
 
 var errSyntheticReconcile = errors.New("synthetic reconcile failure")

@@ -315,7 +315,7 @@ func (c *Controller) reconcileOnce(ctx context.Context, state *listerState) erro
 
 	routes = FilterHTTPRoutes(routes, survivors)
 
-	hosts := ExtractHostnames(ingresses, gateways, routes)
+	hosts := ExtractHostnames(ingresses, gateways, routes, nil)
 
 	c.log.Debug("reconcile applying", "hosts", len(hosts))
 
