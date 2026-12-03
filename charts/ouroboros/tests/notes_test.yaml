@@ -61,3 +61,11 @@ tests:
     asserts:
       - equalRaw:
           value: ""
+
+  - it: Gateway-API sources list GRPCRoute next to HTTPRoute when gatewayApi.enabled
+    template: NOTES.txt
+    set:
+      controller.gatewayApi.enabled: true
+    asserts:
+      - matchRegexRaw:
+          pattern: "HTTPRoute / GRPCRoute hostname"
