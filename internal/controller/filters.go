@@ -82,11 +82,53 @@ func FilterGateways(gateways []*gatewayv1.Gateway, className string) []*gatewayv
 // surviving Gateway: the hostname still reaches the proxy that way, so
 // hairpin is still required.
 func FilterHTTPRoutes(routes []*gatewayv1.HTTPRoute, survivors []*gatewayv1.Gateway) []*gatewayv1.HTTPRoute {
+	return filterRoutes(routes, survivors, func(route *gatewayv1.HTTPRoute) (string, []gatewayv1.ParentReference) {
+		return route.Namespace, route.Spec.ParentRefs
+	})
+}
+
+// FilterGRPCRoutes applies the FilterHTTPRoutes contract to GRPCRoutes.
+func FilterGRPCRoutes(routes []*gatewayv1.GRPCRoute, survivors []*gatewayv1.Gateway) []*gatewayv1.GRPCRoute {
+	return filterRoutes(routes, survivors, func(route *gatewayv1.GRPCRoute) (string, []gatewayv1.ParentReference) {
+		return route.Namespace, route.Spec.ParentRefs
+	})
+}
+
+func filterRoutes[R any](
+	routes []*R,
+	survivors []*gatewayv1.Gateway,
+	parents func(route *R) (string, []gatewayv1.ParentReference),
+) []*R {
+	keys := survivorKeys(survivors)
+	out := make([]*R, 0, len(routes))
+
+	for _, route := range routes {
+		if route == nil {
+			continue
+		}
+
+		if keys != nil {
+			namespace, refs := parents(route)
+			if !attachedToAny(namespace, refs, keys) {
+				continue
+			}
+		}
+
+		out = append(out, route)
+	}
+
+	return out
+}
+
+// survivorKeys returns nil for nil survivors (filter disabled) and a
+// possibly empty set otherwise (filter enabled).
+func survivorKeys(survivors []*gatewayv1.Gateway) map[gatewayKey]struct{} {
 	if survivors == nil {
-		return passThroughRoutes(routes)
+		return nil
 	}
 
 	keys := make(map[gatewayKey]struct{}, len(survivors))
+
 	for _, gateway := range survivors {
 		if gateway == nil {
 			continue
@@ -95,33 +137,7 @@ func FilterHTTPRoutes(routes []*gatewayv1.HTTPRoute, survivors []*gatewayv1.Gate
 		keys[gatewayKey{Namespace: gateway.Namespace, Name: gateway.Name}] = struct{}{}
 	}
 
-	out := make([]*gatewayv1.HTTPRoute, 0, len(routes))
-
-	for _, route := range routes {
-		if route == nil {
-			continue
-		}
-
-		if routeAttachedToAny(route, keys) {
-			out = append(out, route)
-		}
-	}
-
-	return out
-}
-
-func passThroughRoutes(routes []*gatewayv1.HTTPRoute) []*gatewayv1.HTTPRoute {
-	out := make([]*gatewayv1.HTTPRoute, 0, len(routes))
-
-	for _, route := range routes {
-		if route == nil {
-			continue
-		}
-
-		out = append(out, route)
-	}
-
-	return out
+	return keys
 }
 
 type gatewayKey struct {
@@ -134,12 +150,12 @@ type gatewayKey struct {
 // gateway.networking.k8s.io per spec.
 const gatewayAPIGroup = "gateway.networking.k8s.io"
 
-func routeAttachedToAny(route *gatewayv1.HTTPRoute, survivors map[gatewayKey]struct{}) bool {
-	for index := range route.Spec.ParentRefs {
-		ref := &route.Spec.ParentRefs[index]
+func attachedToAny(routeNamespace string, refs []gatewayv1.ParentReference, survivors map[gatewayKey]struct{}) bool {
+	for index := range refs {
+		ref := &refs[index]
 
 		// Skip parentRefs that target a non-Gateway resource. With
-		// Gateway-API for Mesh (GEP-1426) HTTPRoute parentRefs can point
+		// Gateway-API for Mesh (GEP-1426) route parentRefs can point
 		// at Service, and a same-named Service in the same namespace as
 		// a surviving Gateway would otherwise fool the filter. Defaults
 		// per spec: empty Group = gateway.networking.k8s.io, empty Kind
@@ -152,7 +168,7 @@ func routeAttachedToAny(route *gatewayv1.HTTPRoute, survivors map[gatewayKey]str
 			continue
 		}
 
-		ns := route.Namespace
+		ns := routeNamespace
 		if ref.Namespace != nil {
 			ns = string(*ref.Namespace)
 		}

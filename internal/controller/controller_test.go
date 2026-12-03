@@ -13,7 +13,10 @@ import (
 	"github.com/cockroachdb/errors"
 	networkingv1 "k8s.io/api/networking/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	fakediscovery "k8s.io/client-go/discovery/fake"
 	corefake "k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
 	gatewayfake "sigs.k8s.io/gateway-api/pkg/client/clientset/versioned/fake"
 
@@ -74,9 +77,14 @@ const (
 	testGatewayProxy        = "gw-proxy"
 	testPlainListener       = "plain"
 	testObjectName          = "test"
+	testRouteKept           = "kept"
+	testHostGRPC            = "grpc.example.com"
 )
 
-var errSyntheticReconcile = errors.New("synthetic reconcile failure")
+var (
+	errSyntheticReconcile = errors.New("synthetic reconcile failure")
+	errSyntheticDiscovery = errors.New("synthetic discovery failure")
+)
 
 type recordingReconciler struct {
 	calls     atomic.Int32
@@ -510,4 +518,194 @@ func TestNew_DoesNotMutateInputOptions(t *testing.T) {
 	if opts.Logger != nil {
 		t.Fatalf("New populated opts.Logger: got %v, want nil", opts.Logger)
 	}
+}
+
+// serveGatewayAPIResources makes the fake discovery report the given
+// gateway.networking.k8s.io/v1 resources as served.
+func serveGatewayAPIResources(t *testing.T, client *gatewayfake.Clientset, resources ...string) {
+	t.Helper()
+
+	disc, ok := client.Discovery().(*fakediscovery.FakeDiscovery)
+	if !ok {
+		t.Fatalf("unexpected discovery type %T", client.Discovery())
+	}
+
+	list := &metav1.APIResourceList{GroupVersion: gatewayv1.GroupVersion.String()}
+	for _, name := range resources {
+		list.APIResources = append(list.APIResources, metav1.APIResource{Name: name, Namespaced: true})
+	}
+
+	disc.Resources = []*metav1.APIResourceList{list}
+}
+
+func grpcRouteOn(name, gatewayName, host string) *gatewayv1.GRPCRoute {
+	return &gatewayv1.GRPCRoute{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: testNamespaceDefault},
+		Spec: gatewayv1.GRPCRouteSpec{
+			CommonRouteSpec: gatewayv1.CommonRouteSpec{
+				ParentRefs: []gatewayv1.ParentReference{{Name: gatewayv1.ObjectName(gatewayName)}},
+			},
+			Hostnames: []gatewayv1.Hostname{gatewayv1.Hostname(host)},
+		},
+	}
+}
+
+func startController(t *testing.T, opts *controller.Options) (context.Context, <-chan error) {
+	t.Helper()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	t.Cleanup(cancel)
+
+	done := make(chan error, 1)
+
+	go func() { done <- controller.New(opts).Run(ctx) }()
+
+	return ctx, done
+}
+
+func TestController_PicksUpGRPCRouteWhenServed(t *testing.T) {
+	t.Parallel()
+
+	gwClient := gatewayfake.NewSimpleClientset()
+	serveGatewayAPIResources(t, gwClient, "gateways", "httproutes", "grpcroutes")
+
+	rec := &recordingReconciler{}
+
+	ctx, _ := startController(t, &controller.Options{
+		Core:         corefake.NewSimpleClientset(),
+		Gateway:      gwClient,
+		EnableGW:     true,
+		Reconciler:   rec.Reconcile,
+		ResyncPeriod: time.Hour,
+	})
+
+	_, createErr := gwClient.GatewayV1().GRPCRoutes(testNamespaceDefault).
+		Create(ctx, grpcRouteOn("grpc", testGatewayName, testHostGRPC), metav1.CreateOptions{})
+	if createErr != nil {
+		t.Fatalf("create grpcroute: %v", createErr)
+	}
+
+	waitFor(t, syncTimeout, func() bool {
+		hosts := rec.Hosts()
+
+		return len(hosts) == 1 && hosts[0] == testHostGRPC
+	})
+}
+
+// TestController_SkipsGRPCRouteWhenNotServed pins the upgrade path for
+// clusters whose Gateway API CRDs predate GRPCRoute v1: the controller must
+// keep serving Gateway/HTTPRoute hostnames instead of blocking forever on
+// an informer for a resource the apiserver does not know.
+func TestController_SkipsGRPCRouteWhenNotServed(t *testing.T) {
+	t.Parallel()
+
+	gwClient := gatewayfake.NewSimpleClientset()
+	serveGatewayAPIResources(t, gwClient, "gateways", "httproutes")
+
+	rec := &recordingReconciler{}
+	logger, captured := captureLogs(slog.LevelInfo)
+
+	ctx, _ := startController(t, &controller.Options{
+		Core:         corefake.NewSimpleClientset(),
+		Gateway:      gwClient,
+		EnableGW:     true,
+		Reconciler:   rec.Reconcile,
+		ResyncPeriod: time.Hour,
+		Logger:       logger,
+	})
+
+	_, grpcErr := gwClient.GatewayV1().GRPCRoutes(testNamespaceDefault).
+		Create(ctx, grpcRouteOn("grpc", testGatewayName, testHostGRPC), metav1.CreateOptions{})
+	if grpcErr != nil {
+		t.Fatalf("create grpcroute: %v", grpcErr)
+	}
+
+	_, httpErr := gwClient.GatewayV1().HTTPRoutes(testNamespaceDefault).
+		Create(ctx, httpRouteWithHostnames("rest", exampleHost), metav1.CreateOptions{})
+	if httpErr != nil {
+		t.Fatalf("create httproute: %v", httpErr)
+	}
+
+	waitFor(t, syncTimeout, func() bool {
+		hosts := rec.Hosts()
+
+		return len(hosts) == 1 && hosts[0] == exampleHost
+	})
+
+	if out := captured(); !strings.Contains(out, "grpcroutes") || !strings.Contains(out, "level=WARN") {
+		t.Errorf("expected a Warn naming grpcroutes when the resource is not served; got logs:\n%s", out)
+	}
+}
+
+func TestController_FailsWhenGRPCRouteDiscoveryErrors(t *testing.T) {
+	t.Parallel()
+
+	gwClient := gatewayfake.NewSimpleClientset()
+	gwClient.PrependReactor("get", "resource", func(_ k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, errSyntheticDiscovery
+	})
+
+	_, done := startController(t, &controller.Options{
+		Core:         corefake.NewSimpleClientset(),
+		Gateway:      gwClient,
+		EnableGW:     true,
+		Reconciler:   func(_ context.Context, _ []string) error { return nil },
+		ResyncPeriod: time.Hour,
+	})
+
+	select {
+	case err := <-done:
+		if !errors.Is(err, errSyntheticDiscovery) {
+			t.Fatalf("Run must surface the discovery error; got %v", err)
+		}
+	case <-time.After(syncTimeout):
+		t.Fatal("Run did not fail on a discovery error")
+	}
+}
+
+// TestController_AppliesGatewayClassFilterToGRPCRoutes pins the wiring of
+// FilterGRPCRoutes: only the GRPCRoute attached to a Gateway of the
+// configured class may surface.
+func TestController_AppliesGatewayClassFilterToGRPCRoutes(t *testing.T) {
+	t.Parallel()
+
+	gwClient := gatewayfake.NewSimpleClientset()
+	serveGatewayAPIResources(t, gwClient, "gateways", "httproutes", "grpcroutes")
+
+	rec := &recordingReconciler{}
+
+	ctx, _ := startController(t, &controller.Options{
+		Core:         corefake.NewSimpleClientset(),
+		Gateway:      gwClient,
+		EnableGW:     true,
+		Reconciler:   rec.Reconcile,
+		ResyncPeriod: time.Hour,
+		GatewayClass: classEnvoyProxy,
+	})
+
+	objects := []struct {
+		gateway *gatewayv1.Gateway
+		route   *gatewayv1.GRPCRoute
+	}{
+		{gatewayWithClass("gw-plain", "envoy-plain"), grpcRouteOn("skipped", "gw-plain", "skipped.example.com")},
+		{gatewayWithClass(testGatewayProxy, classEnvoyProxy), grpcRouteOn(testRouteKept, testGatewayProxy, testHostGRPC)},
+	}
+
+	for _, obj := range objects {
+		_, gwErr := gwClient.GatewayV1().Gateways(testNamespaceDefault).Create(ctx, obj.gateway, metav1.CreateOptions{})
+		if gwErr != nil {
+			t.Fatalf("create gateway: %v", gwErr)
+		}
+
+		_, rtErr := gwClient.GatewayV1().GRPCRoutes(testNamespaceDefault).Create(ctx, obj.route, metav1.CreateOptions{})
+		if rtErr != nil {
+			t.Fatalf("create grpcroute: %v", rtErr)
+		}
+	}
+
+	waitFor(t, syncTimeout, func() bool {
+		hosts := rec.Hosts()
+
+		return len(hosts) == 1 && hosts[0] == testHostGRPC
+	})
 }

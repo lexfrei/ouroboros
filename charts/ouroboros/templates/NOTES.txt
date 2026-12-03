@@ -48,6 +48,6 @@ Verify the DaemonSet is writing /etc/hosts entries on each node:
 {{- end }}
 
 Then DNS resolution for hostnames named in any Ingress's spec.tls[].hosts
-{{- if .Values.controller.gatewayApi.enabled }} or any Gateway listener / HTTPRoute hostname{{ end }}
+{{- if .Values.controller.gatewayApi.enabled }} or any Gateway listener / HTTPRoute / GRPCRoute hostname{{ end }}
 will resolve to the proxy Service ClusterIP from inside the cluster.
 {{- end }}

@@ -11,4 +11,7 @@ type listerState struct {
 	ingress networkingv1lister.IngressLister
 	gateway gatewayv1lister.GatewayLister
 	route   gatewayv1lister.HTTPRouteLister
+
+	// grpcRoute is also nil when the apiserver does not serve GRPCRoute v1.
+	grpcRoute gatewayv1lister.GRPCRouteLister
 }

@@ -58,10 +58,24 @@ func httpRouteWithHostnames(name string, hostnames ...string) *gatewayv1.HTTPRou
 	}
 }
 
+func grpcRouteWithHostnames(name string, hostnames ...string) *gatewayv1.GRPCRoute {
+	hosts := make([]gatewayv1.Hostname, 0, len(hostnames))
+	for _, host := range hostnames {
+		hosts = append(hosts, gatewayv1.Hostname(host))
+	}
+
+	return &gatewayv1.GRPCRoute{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: testNamespaceDefault},
+		Spec: gatewayv1.GRPCRouteSpec{
+			Hostnames: hosts,
+		},
+	}
+}
+
 func TestExtractHostnames_EmptyInputsReturnEmpty(t *testing.T) {
 	t.Parallel()
 
-	got := controller.ExtractHostnames(nil, nil, nil)
+	got := controller.ExtractHostnames(nil, nil, nil, nil)
 	if len(got) != 0 {
 		t.Errorf("expected empty result, got %v", got)
 	}
@@ -72,7 +86,7 @@ func TestExtractHostnames_PullsFromIngressTLS(t *testing.T) {
 
 	got := controller.ExtractHostnames(
 		[]*networkingv1.Ingress{ingressTLS("a", exampleHost, "bar.example.com")},
-		nil, nil,
+		nil, nil, nil,
 	)
 
 	want := []string{"bar.example.com", exampleHost}
@@ -88,7 +102,7 @@ func TestExtractHostnames_IgnoresIngressWithoutTLS(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{Name: testPlainListener, Namespace: testNamespaceDefault},
 	}
 
-	got := controller.ExtractHostnames([]*networkingv1.Ingress{plain}, nil, nil)
+	got := controller.ExtractHostnames([]*networkingv1.Ingress{plain}, nil, nil, nil)
 	if len(got) != 0 {
 		t.Errorf("expected empty result for non-TLS Ingress, got %v", got)
 	}
@@ -99,7 +113,7 @@ func TestExtractHostnames_PullsFromGatewayListener(t *testing.T) {
 
 	got := controller.ExtractHostnames(nil,
 		[]*gatewayv1.Gateway{gatewayWithHostnames("gw", exampleHost, "")},
-		nil)
+		nil, nil)
 
 	want := []string{exampleHost}
 	if !reflect.DeepEqual(got, want) {
@@ -111,7 +125,7 @@ func TestExtractHostnames_PullsFromHTTPRoute(t *testing.T) {
 	t.Parallel()
 
 	got := controller.ExtractHostnames(nil, nil,
-		[]*gatewayv1.HTTPRoute{httpRouteWithHostnames("rt", "api.example.com", "edge.example.com")})
+		[]*gatewayv1.HTTPRoute{httpRouteWithHostnames("rt", "api.example.com", "edge.example.com")}, nil)
 
 	want := []string{"api.example.com", "edge.example.com"}
 	if !reflect.DeepEqual(got, want) {
@@ -124,7 +138,7 @@ func TestExtractHostnames_DropsWildcardsAndBlanks(t *testing.T) {
 
 	got := controller.ExtractHostnames(
 		[]*networkingv1.Ingress{ingressTLS("a", exampleHost, "*.wild.example.com", "")},
-		nil, nil,
+		nil, nil, nil,
 	)
 
 	for _, host := range got {
@@ -145,6 +159,7 @@ func TestExtractHostnames_DeduplicatesAcrossSources(t *testing.T) {
 		[]*networkingv1.Ingress{ingressTLS("a", "Foo.example.com")},
 		[]*gatewayv1.Gateway{gatewayWithHostnames("gw", "FOO.example.com")},
 		[]*gatewayv1.HTTPRoute{httpRouteWithHostnames("rt", exampleHost)},
+		nil,
 	)
 
 	want := []string{exampleHost}
@@ -158,7 +173,7 @@ func TestExtractHostnames_OutputIsSortedAndLowercase(t *testing.T) {
 
 	got := controller.ExtractHostnames(
 		[]*networkingv1.Ingress{ingressTLS("a", "Zeta.example.com", "Alpha.example.com", "MIDDLE.example.com")},
-		nil, nil,
+		nil, nil, nil,
 	)
 
 	want := []string{"alpha.example.com", "middle.example.com", "zeta.example.com"}
@@ -184,7 +199,7 @@ func TestExtractHostnames_GatewayHostnamesAreNotTLSFiltered(t *testing.T) {
 		},
 	}
 
-	got := controller.ExtractHostnames(nil, []*gatewayv1.Gateway{httpOnly}, nil)
+	got := controller.ExtractHostnames(nil, []*gatewayv1.Gateway{httpOnly}, nil, nil)
 	if len(got) != 1 || got[0] != "plain.example.com" {
 		t.Errorf("HTTP-only Gateway hostname must be included (Gateway-API is not TLS-filtered): got %v", got)
 	}
@@ -197,10 +212,51 @@ func TestExtractHostnames_SkipsNilEntries(t *testing.T) {
 		[]*networkingv1.Ingress{nil, ingressTLS("a", exampleHost)},
 		[]*gatewayv1.Gateway{nil},
 		[]*gatewayv1.HTTPRoute{nil},
+		nil,
 	)
 
 	want := []string{exampleHost}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("nil entries must not panic; got %v, want %v", got, want)
+	}
+}
+
+func TestExtractHostnames_PullsFromGRPCRoute(t *testing.T) {
+	t.Parallel()
+
+	got := controller.ExtractHostnames(nil, nil, nil,
+		[]*gatewayv1.GRPCRoute{grpcRouteWithHostnames("grpc", testHostGRPC, "Rpc.Example.com")})
+
+	want := []string{testHostGRPC, "rpc.example.com"}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("got %v, want %v", got, want)
+	}
+}
+
+func TestExtractHostnames_GRPCRouteDropsWildcardsAndNilEntries(t *testing.T) {
+	t.Parallel()
+
+	got := controller.ExtractHostnames(nil, nil, nil,
+		[]*gatewayv1.GRPCRoute{nil, grpcRouteWithHostnames("grpc", "*.grpc.example.com", "", exampleHost)})
+
+	want := []string{exampleHost}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("got %v, want %v", got, want)
+	}
+}
+
+func TestExtractHostnames_DeduplicatesAcrossHTTPAndGRPCRoutes(t *testing.T) {
+	t.Parallel()
+
+	// A single hostname commonly serves both REST and gRPC through the
+	// same Gateway; it must produce exactly one rewrite.
+	got := controller.ExtractHostnames(nil, nil,
+		[]*gatewayv1.HTTPRoute{httpRouteWithHostnames("rest", exampleHost)},
+		[]*gatewayv1.GRPCRoute{grpcRouteWithHostnames("grpc", "FOO.example.com", testHostGRPC)},
+	)
+
+	want := []string{exampleHost, testHostGRPC}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("got %v, want %v", got, want)
 	}
 }
