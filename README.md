@@ -10,7 +10,7 @@ When an external load balancer in front of an ingress-controller (typically `ing
 
 `ouroboros` fixes this with two cooperating components:
 
-1. A **controller** that watches `Ingress` (and optionally Gateway-API `Gateway` + `HTTPRoute`) and rewrites the `kube-system/coredns` ConfigMap so internal lookups for those hostnames resolve to a small in-cluster proxy.
+1. A **controller** that watches `Ingress` (and optionally Gateway-API `Gateway` + `HTTPRoute` + `GRPCRoute`) and rewrites the `kube-system/coredns` ConfigMap so internal lookups for those hostnames resolve to a small in-cluster proxy.
 2. A **TCP proxy** that listens on 8080/8443, prepends the PROXY-protocol v1 header, and forwards to the real ingress-controller.
 
 Both components ship as one binary, dispatched by subcommand.
@@ -69,6 +69,8 @@ Enable Gateway-API support:
 ```bash
 --set controller.gatewayApi.enabled=true
 ```
+
+This watches `Gateway`, `HTTPRoute` and `GRPCRoute`. `GRPCRoute` needs the `gateway.networking.k8s.io/v1` version of the CRD (Gateway API v1.1+). On older CRD bundles the controller logs a warning at startup and keeps working with `Gateway` and `HTTPRoute` only; restart the controller after upgrading the CRDs to pick `GRPCRoute` up.
 
 ## Modes
 
@@ -214,7 +216,7 @@ Service-mode keeps the chart-rendered Services lightweight (`spec.clusterIP: Non
 **Coverage caveat (both modes).** Hostname extraction is asymmetric by design:
 
 - **Ingress**: only `spec.tls[].hosts` is read; plain HTTP-only Ingresses are ignored. The hairpin-NAT problem manifests for TLS-terminated PROXY-protocol traffic.
-- **Gateway-API**: `Gateway.spec.listeners[].hostname` and `HTTPRoute.spec.hostnames` are read **regardless of protocol**. Listeners are commonly paired (HTTP + HTTPS for redirect-to-TLS), and operators expect both to be hairpinned.
+- **Gateway-API**: `Gateway.spec.listeners[].hostname`, `HTTPRoute.spec.hostnames` and `GRPCRoute.spec.hostnames` are read **regardless of protocol**. Listeners are commonly paired (HTTP + HTTPS for redirect-to-TLS), and operators expect both to be hairpinned.
 
 **etc-hosts caveat.** Each DaemonSet pod runs a full controller — Ingress/Gateway informers per node. On large clusters that is N replicated kube-apiserver watches producing identical results. Prefer `coredns` mode unless your nodes genuinely bypass cluster DNS.
 
@@ -278,7 +280,7 @@ Both subcommands accept flags **and** env vars (flags override env, env override
 | --------------------- | -------------------------------------- | -------------------------------------------------------- | -------------------------------------------------------------- |
 | `--mode`              | `OUROBOROS_CONTROLLER_MODE`            | `coredns`                                                | One of `coredns`, `coredns-import`, `etc-hosts`, `external-dns`. |
 | `--kubeconfig`        | `OUROBOROS_CONTROLLER_KUBECONFIG`      | *(empty = in-cluster)*                                   | Path to a kubeconfig file.                                     |
-| `--gateway-api`       | `OUROBOROS_CONTROLLER_GATEWAY_API`     | `false`                                                  | Watch Gateway/HTTPRoute in addition to Ingress.                |
+| `--gateway-api`       | `OUROBOROS_CONTROLLER_GATEWAY_API`     | `false`                                                  | Watch Gateway/HTTPRoute/GRPCRoute in addition to Ingress. GRPCRoute is skipped with a warning when the apiserver does not serve it. |
 | `--resync`            | `OUROBOROS_CONTROLLER_RESYNC`          | `10m`                                                    | Informer resync period.                                        |
 | `--coredns-namespace` | `OUROBOROS_CONTROLLER_COREDNS_NAMESPACE` | `kube-system`                                          | CoreDNS ConfigMap namespace.                                   |
 | `--coredns-configmap` | `OUROBOROS_CONTROLLER_COREDNS_CONFIGMAP` | `coredns`                                              | CoreDNS ConfigMap name.                                        |
@@ -300,7 +302,7 @@ Both subcommands accept flags **and** env vars (flags override env, env override
 | `--external-dns-output`        | `OUROBOROS_CONTROLLER_EXTERNAL_DNS_OUTPUT`        | `crd`                 | One of `crd` (DNSEndpoint CRs) or `service` (annotated headless Services). |
 | `--external-dns-annotation-prefix` | `OUROBOROS_CONTROLLER_EXTERNAL_DNS_ANNOTATION_PREFIX` | `external-dns.alpha.kubernetes.io/` | Annotation prefix for `output=service`. Must end with `/`. Override to match your target external-dns instance's `--annotation-prefix`. |
 | `--ingress-class`              | `OUROBOROS_CONTROLLER_INGRESS_CLASS`              | *(empty)*             | Filter Ingresses by `spec.ingressClassName`. Empty = all. Ingresses without an explicit class are dropped under the filter. |
-| `--gateway-class`              | `OUROBOROS_CONTROLLER_GATEWAY_CLASS`              | *(empty)*             | Filter Gateways by `spec.gatewayClassName` (and HTTPRoutes attached to surviving Gateways). Empty = all. |
+| `--gateway-class`              | `OUROBOROS_CONTROLLER_GATEWAY_CLASS`              | *(empty)*             | Filter Gateways by `spec.gatewayClassName` (and HTTPRoutes / GRPCRoutes attached to surviving Gateways). Empty = all. |
 | `--cluster-domain`             | `OUROBOROS_CONTROLLER_CLUSTER_DOMAIN`             | *(auto-detect from `/etc/resolv.conf`, fallback `cluster.local`)* | Kubernetes cluster DNS domain. The chart sets this from `controller.clusterDomain`; bare-binary deployments inherit auto-detection unless this flag/env overrides. The detected value is logged at startup and compared against `--proxy-fqdn`; a mismatch produces a `WARN` log line but does not block startup. |
 | `--log-level`                  | `OUROBOROS_CONTROLLER_LOG_LEVEL`                  | `info`                | Slog handler verbosity: `debug`, `info`, `warn`, or `error`. Validated at startup (typos fail rather than silently downgrade). Set to `debug` to surface per-event informer activity (`AddFunc`/`UpdateFunc`/`DeleteFunc`) and reconcile pacing — useful when an Ingress-event-to-rewrite latency looks suspicious (e.g. tenant-apiserver behind konnectivity). |
 

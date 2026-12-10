@@ -48,7 +48,9 @@ controller:
   tolerations: []
   affinity: {}
   topologySpreadConstraints: []
-  # -- Watch Gateway API resources in addition to Ingress.
+  # -- Watch Gateway API resources (Gateway, HTTPRoute, GRPCRoute) in addition
+  # to Ingress. GRPCRoute is skipped with a warning when the cluster's Gateway
+  # API CRDs do not serve it (older than v1.1).
   gatewayApi:
     enabled: false
   # -- Restrict hostname extraction to Ingresses with this spec.ingressClassName.
@@ -57,7 +59,8 @@ controller:
   # hairpinning hostnames whose serving controller does not need it.
   ingressClass: ""
   # -- Restrict hostname extraction to Gateways with this spec.gatewayClassName
-  # and to HTTPRoutes attached to them via parentRefs. Empty = all classes.
+  # and to HTTPRoutes / GRPCRoutes attached to them via parentRefs. Empty = all
+  # classes.
   gatewayClass: ""
   # -- CoreDNS ConfigMap to mutate (coredns mode).
   coredns:

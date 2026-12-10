@@ -164,7 +164,8 @@ type ControllerConfig struct {
 	// spec.ingressClassName matches it. Empty disables the filter.
 	IngressClass string
 	// GatewayClass scopes hostname extraction to Gateways whose
-	// spec.gatewayClassName matches it (and HTTPRoutes attached to them).
+	// spec.gatewayClassName matches it (and HTTPRoutes / GRPCRoutes attached
+	// to them).
 	GatewayClass string
 
 	// ExternalDNS* fields apply when Mode == ModeExternalDNS.
@@ -768,12 +769,13 @@ func ParseControllerFlags(args []string) (ControllerConfig, error) {
 func registerCoreFlags(flagSet *flag.FlagSet, cfg *ControllerConfig, mode *string) {
 	flagSet.StringVar(mode, "mode", *mode, ModeFlagUsage())
 	flagSet.StringVar(&cfg.KubeConfig, "kubeconfig", cfg.KubeConfig, "kubeconfig path (empty = in-cluster)")
-	flagSet.BoolVar(&cfg.EnableGatewayAPI, "gateway-api", cfg.EnableGatewayAPI, "watch Gateway API resources in addition to Ingress")
+	flagSet.BoolVar(&cfg.EnableGatewayAPI, "gateway-api", cfg.EnableGatewayAPI,
+		"watch Gateway API resources (Gateway, HTTPRoute, GRPCRoute) in addition to Ingress")
 	flagSet.DurationVar(&cfg.ResyncPeriod, "resync", cfg.ResyncPeriod, "informer resync period")
 	flagSet.StringVar(&cfg.IngressClass, "ingress-class", cfg.IngressClass,
 		"only watch Ingresses with this spec.ingressClassName (empty = all)")
 	flagSet.StringVar(&cfg.GatewayClass, "gateway-class", cfg.GatewayClass,
-		"only watch Gateways with this spec.gatewayClassName and attached HTTPRoutes (empty = all)")
+		"only watch Gateways with this spec.gatewayClassName and attached HTTPRoutes/GRPCRoutes (empty = all)")
 	flagSet.StringVar(&cfg.ClusterDomain, "cluster-domain", cfg.ClusterDomain,
 		"Kubernetes cluster DNS domain (empty = auto-detect from /etc/resolv.conf)")
 	flagSet.StringVar(&cfg.LogLevel, "log-level", cfg.LogLevel,

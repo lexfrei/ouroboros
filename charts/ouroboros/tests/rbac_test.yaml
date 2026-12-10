@@ -15,7 +15,7 @@ tests:
             resources: ["ingresses"]
             verbs: ["get", "list", "watch"]
 
-  - it: ClusterRole adds Gateway and HTTPRoute when gatewayApi.enabled
+  - it: ClusterRole adds Gateway, HTTPRoute and GRPCRoute when gatewayApi.enabled
     template: clusterrole.yaml
     set:
       controller.gatewayApi.enabled: true
@@ -24,17 +24,20 @@ tests:
           path: rules
           content:
             apiGroups: ["gateway.networking.k8s.io"]
-            resources: ["gateways", "httproutes"]
+            resources: ["gateways", "httproutes", "grpcroutes"]
             verbs: ["get", "list", "watch"]
 
   - it: ClusterRole excludes Gateway-API rules by default
     template: clusterrole.yaml
     asserts:
+      - lengthEqual:
+          path: rules
+          count: 1
       - notContains:
           path: rules
           content:
             apiGroups: ["gateway.networking.k8s.io"]
-            resources: ["gateways", "httproutes"]
+            resources: ["gateways", "httproutes", "grpcroutes"]
             verbs: ["get", "list", "watch"]
 
   - it: ClusterRole does not grant services access in etcHosts mode (controller does not look services up)
