@@ -1,0 +1,151 @@
+name: PR Privileged
+
+# workflow_run runs the default-branch copy of this file with a write token,
+# after the PR workflow finishes. Nothing from the PR is checked out here.
+on:
+  workflow_run:
+    workflows: ["PR"]
+    types: [completed]
+
+permissions:
+  pull-requests: write
+  actions: read
+
+jobs:
+  notify:
+    name: Notify PR
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    if: >-
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.conclusion == 'success'
+    steps:
+      # pr-metadata is kept for one day, so a run re-run after that (a rerun
+      # of only its failed jobs does not re-upload it) has none. Without it
+      # there is no PR to act on: end here instead of failing.
+      - name: Check that the PR metadata is still there
+        id: meta
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+        run: |
+          set -euo pipefail
+          count="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${RUN_ID}/artifacts?name=pr-metadata" --jq '[.artifacts[] | select(.expired | not)] | length')"
+          if [[ "${count}" == "0" ]]; then
+            echo "::notice::Run ${RUN_ID} has no pr-metadata artifact (expired after its one-day retention, or never uploaded); nothing to do. Re-run that whole workflow to act on its PR."
+            echo "present=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Download PR metadata
+        if: steps.meta.outputs.present == 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: pr-metadata
+          path: untrusted/meta
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Read and validate PR number
+        id: pr
+        if: steps.meta.outputs.present == 'true'
+        run: |
+          PR_NUMBER=$(head --bytes=32 untrusted/meta/pr-number.txt)
+          if ! [[ "$PR_NUMBER" =~ ^[0-9]+$ ]]; then
+            echo "ERROR: Invalid PR number: $PR_NUMBER"
+            exit 1
+          fi
+          echo "number=$PR_NUMBER" >> "$GITHUB_OUTPUT"
+
+      # pr-number.txt comes from a fork's own copy of pr.yml, so it can name
+      # any PR, and runs finish in any order. Acting only on a run whose head
+      # commit and head repository are the PR's current ones rules out both.
+      - name: Check the PR is the one this run built
+        id: match
+        if: steps.meta.outputs.present == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ steps.pr.outputs.number }}
+          RUN_HEAD: ${{ github.event.workflow_run.head_sha }} ${{ github.event.workflow_run.head_repository.full_name }}
+        run: |
+          set -euo pipefail
+          pr_head="$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}" --jq '"\(.head.sha) \(.head.repo.full_name)"')"
+          if [[ "${pr_head}" == "${RUN_HEAD}" ]]; then
+            echo "current=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::PR #${PR_NUMBER} is at '${pr_head}', this run built '${RUN_HEAD}'; skipping"
+            echo "current=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Check if first build
+        id: first_build
+        if: steps.match.outputs.current == 'true'
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          PR_NUMBER: ${{ steps.pr.outputs.number }}
+        with:
+          result-encoding: string
+          script: |
+            const labels = await github.rest.issues.listLabelsOnIssue({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: Number(process.env.PR_NUMBER),
+            });
+
+            const hasLabel = labels.data.some(label => label.name === 'Container Available');
+            return hasLabel ? 'false' : 'true';
+
+      - name: Add label
+        if: steps.first_build.outputs.result == 'true'
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          PR_NUMBER: ${{ steps.pr.outputs.number }}
+        with:
+          script: |
+            await github.rest.issues.addLabels({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: Number(process.env.PR_NUMBER),
+              labels: ['Container Available'],
+            });
+
+      - name: Comment on PR
+        if: steps.first_build.outputs.result == 'true'
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          PR_NUMBER: ${{ steps.pr.outputs.number }}
+        with:
+          script: |
+            const prNumber = Number(process.env.PR_NUMBER);
+            const imageTag = `ttl.sh/lexfrei/ouroboros:pr-${prNumber}-1d`;
+            const helmOverride = [
+              "helm install ouroboros oci://ghcr.io/lexfrei/charts/ouroboros \\",
+              "  --namespace ouroboros --create-namespace \\",
+              `  --set image.repository=ttl.sh/lexfrei/ouroboros \\`,
+              `  --set image.tag=pr-${prNumber}-1d \\`,
+              "  --set image.pullPolicy=Always",
+            ].join("\n");
+
+            const body = [
+              "## Container image available",
+              "",
+              "**Multi-arch image (amd64 + arm64):**",
+              "```bash",
+              `docker pull ${imageTag}`,
+              "```",
+              "",
+              "**Try the PR build via Helm:**",
+              "```bash",
+              helmOverride,
+              "```",
+              "",
+              "> Image is rebuilt on every push and expires 24h after the last push (ttl.sh).",
+            ].join("\n");
+
+            await github.rest.issues.createComment({
+              issue_number: prNumber,
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              body: body,
+            });
