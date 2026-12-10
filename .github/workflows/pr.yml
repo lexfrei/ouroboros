@@ -10,15 +10,31 @@ concurrency:
 
 permissions:
   contents: read
-  pull-requests: write
-  issues: write
 
 # Lint, test, helm and e2e are owned by ci.yml — this workflow only
 # publishes a PR-scoped multi-arch image to ttl.sh so reviewers can pull
 # and run the binary against their own cluster (with --set
 # image.repository=ttl.sh/lexfrei/ouroboros --set image.tag=pr-<N>-1d on
-# the chart) without waiting for a release tag.
+# the chart) without waiting for a release tag. Labelling and commenting
+# on the PR live in pr-privileged.yml: a fork's run gets a read-only token.
 jobs:
+  save-pr-metadata:
+    name: Save PR Metadata
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Save PR number
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: echo "${PR_NUMBER}" > pr-number.txt
+
+      - name: Upload PR metadata
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pr-metadata
+          path: pr-number.txt
+          retention-days: 1
+
   build-and-push:
     name: Build (${{ matrix.arch }})
     runs-on: ${{ matrix.runner }}
@@ -142,73 +158,3 @@ jobs:
             echo ""
             echo "> **Note:** image is rebuilt on every push and expires 24h after the last push (ttl.sh)."
           } >> "$GITHUB_STEP_SUMMARY"
-
-  notify:
-    name: Notify PR
-    runs-on: ubuntu-latest
-    needs: merge-manifests
-    steps:
-      - name: Check if first build
-        id: first_build
-        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
-        with:
-          result-encoding: string
-          script: |
-            const labels = await github.rest.issues.listLabelsOnIssue({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              issue_number: context.payload.pull_request.number
-            });
-
-            const hasLabel = labels.data.some(label => label.name === 'Container Available');
-            return hasLabel ? 'false' : 'true';
-
-      - name: Add label
-        if: steps.first_build.outputs.result == 'true'
-        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
-        with:
-          script: |
-            github.rest.issues.addLabels({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              issue_number: context.payload.pull_request.number,
-              labels: ['Container Available']
-            })
-
-      - name: Comment on PR
-        if: steps.first_build.outputs.result == 'true'
-        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
-        with:
-          script: |
-            const prNumber = context.payload.pull_request.number;
-            const imageTag = `ttl.sh/lexfrei/ouroboros:pr-${prNumber}-1d`;
-            const helmOverride = [
-              "helm install ouroboros oci://ghcr.io/lexfrei/charts/ouroboros \\",
-              "  --namespace ouroboros --create-namespace \\",
-              `  --set image.repository=ttl.sh/lexfrei/ouroboros \\`,
-              `  --set image.tag=pr-${prNumber}-1d \\`,
-              "  --set image.pullPolicy=Always",
-            ].join("\n");
-
-            const body = [
-              "## Container image available",
-              "",
-              "**Multi-arch image (amd64 + arm64):**",
-              "```bash",
-              `docker pull ${imageTag}`,
-              "```",
-              "",
-              "**Try the PR build via Helm:**",
-              "```bash",
-              helmOverride,
-              "```",
-              "",
-              "> Image is rebuilt on every push and expires 24h after the last push (ttl.sh).",
-            ].join("\n");
-
-            github.rest.issues.createComment({
-              issue_number: prNumber,
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              body: body,
-            });
