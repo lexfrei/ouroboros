@@ -69,3 +69,34 @@ tests:
           content:
             port: 8443
             protocol: TCP
+
+  - it: admits only 8080 and 8443 when proxy.extraPorts is empty
+    template: networkpolicy.yaml
+    set:
+      networkPolicy.enabled: true
+    asserts:
+      - lengthEqual:
+          path: spec.ingress[0].ports
+          count: 2
+
+  - it: admits the container port of each extra port
+    template: networkpolicy.yaml
+    set:
+      networkPolicy.enabled: true
+      proxy.extraPorts:
+        - name: grpc
+          port: 50051
+          containerPort: 9051
+        - name: alt
+          port: 9443
+    asserts:
+      - contains:
+          path: spec.ingress[0].ports
+          content:
+            port: 9051
+            protocol: TCP
+      - contains:
+          path: spec.ingress[0].ports
+          content:
+            port: 9443
+            protocol: TCP

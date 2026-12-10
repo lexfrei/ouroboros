@@ -26,4 +26,8 @@ spec:
           protocol: TCP
         - port: 8443
           protocol: TCP
+        {{- range .Values.proxy.extraPorts }}
+        - port: {{ default .port .containerPort }}
+          protocol: TCP
+        {{- end }}
 {{- end }}

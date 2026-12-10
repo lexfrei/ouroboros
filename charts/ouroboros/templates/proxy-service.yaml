@@ -22,4 +22,10 @@ spec:
       port: 443
       targetPort: https
       protocol: TCP
+    {{- range .Values.proxy.extraPorts }}
+    - name: {{ .name }}
+      port: {{ .port }}
+      targetPort: {{ .name }}
+      protocol: TCP
+    {{- end }}
 {{- end }}

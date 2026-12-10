@@ -60,6 +60,9 @@ spec:
             - --dial-timeout={{ .Values.proxy.dialTimeout }}
             - --ready-timeout={{ .Values.proxy.readyTimeout }}
             - --shutdown-grace={{ .Values.proxy.shutdownGrace }}
+            {{- with .Values.proxy.extraPorts }}
+            - --extra-ports={{ include "ouroboros.proxyExtraPorts" $ }}
+            {{- end }}
           securityContext:
             {{- toYaml .Values.securityContext | nindent 12 }}
           ports:
@@ -72,6 +75,11 @@ spec:
             - name: health
               containerPort: 8081
               protocol: TCP
+            {{- range .Values.proxy.extraPorts }}
+            - name: {{ .name }}
+              containerPort: {{ default .port .containerPort }}
+              protocol: TCP
+            {{- end }}
           livenessProbe:
             httpGet:
               path: /healthz

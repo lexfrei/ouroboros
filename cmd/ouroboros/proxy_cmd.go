@@ -21,6 +21,11 @@ func runProxy(ctx context.Context, logger *slog.Logger, args []string) error {
 	// regardless of whether the operator passed explicit --target-host or
 	// the chart-default --target-service-name + --target-service-namespace.
 
+	extra := make([]proxy.Forward, 0, len(cfg.ExtraPorts))
+	for _, forward := range cfg.ExtraPorts {
+		extra = append(extra, proxy.Forward(forward))
+	}
+
 	server, newErr := proxy.New(ctx, proxy.Config{
 		HTTPListen:       cfg.HTTPListen,
 		HTTPSListen:      cfg.HTTPSListen,
@@ -32,6 +37,7 @@ func runProxy(ctx context.Context, logger *slog.Logger, args []string) error {
 		ReadyTimeout:     cfg.ReadyTimeout,
 		ShutdownGrace:    cfg.ShutdownGrace,
 		Logger:           logger,
+		Extra:            extra,
 	})
 	if newErr != nil {
 		return errors.Wrap(newErr, "init proxy")
@@ -41,6 +47,7 @@ func runProxy(ctx context.Context, logger *slog.Logger, args []string) error {
 		"http", server.HTTPAddr(),
 		"https", server.HTTPSAddr(),
 		"health", server.HealthAddr(),
+		"extra", server.ExtraAddrs(),
 		"backend", cfg.BackendHost,
 		"cluster-domain", cfg.ClusterDomain)
 

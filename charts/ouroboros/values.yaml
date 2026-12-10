@@ -182,6 +182,17 @@ proxy:
   dialTimeout: 5s
   readyTimeout: 2s
   shutdownGrace: 30s
+  # -- Ports the proxy relays in addition to 80/443. The DNS rewrite sends
+  # every port of a hairpinned hostname to the proxy, so a hostname also
+  # served on another port (gRPC on 50051, for example) is unreachable on it
+  # from inside the cluster unless that port is listed here. The backend
+  # port must accept PROXY protocol v1, like the 80/443 ones. Each entry:
+  # name (port name, at most 15 characters), port (Service port clients
+  # dial), targetPort (backend Service port, defaults to port),
+  # containerPort (port the proxy binds in the pod, defaults to port).
+  extraPorts: []
+  # - name: grpc
+  #   port: 50051
 
 # -- external-dns mode: emit DNSEndpoint CRs that an external-dns
 # deployment in the cluster picks up via --source=crd. Activated by

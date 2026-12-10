@@ -49,6 +49,16 @@ type Config struct {
 	ReadyTimeout     time.Duration
 	ShutdownGrace    time.Duration
 	Logger           *slog.Logger
+
+	// Extra listeners relay to BackendHost on their own BackendPort, for
+	// hostnames that are also served on ports other than 80/443.
+	Extra []Forward
+}
+
+// Forward is one additional listener and the backend port it relays to.
+type Forward struct {
+	Listen      string
+	BackendPort int
 }
 
 // Server is a TCP relay that injects a PROXY-protocol v1 header at the head
@@ -58,6 +68,7 @@ type Server struct {
 	httpL   net.Listener
 	httpsL  net.Listener
 	healthL net.Listener
+	extraL  []net.Listener
 	log     *slog.Logger
 	active  sync.WaitGroup
 
@@ -110,6 +121,17 @@ func (srv *Server) HTTPSAddr() string { return addrOrEmpty(srv.httpsL) }
 // when no health listener is configured.
 func (srv *Server) HealthAddr() string { return addrOrEmpty(srv.healthL) }
 
+// ExtraAddrs returns the actual addresses of the Extra listeners, in
+// Config.Extra order.
+func (srv *Server) ExtraAddrs() []string {
+	addrs := make([]string, 0, len(srv.extraL))
+	for _, listener := range srv.extraL {
+		addrs = append(addrs, listener.Addr().String())
+	}
+
+	return addrs
+}
+
 // Run blocks until ctx is canceled or a fatal listener error occurs. On
 // shutdown it closes all listeners, then waits up to cfg.ShutdownGrace for
 // in-flight connections to drain. A clean shutdown returns nil even when the
@@ -126,6 +148,14 @@ func (srv *Server) Run(ctx context.Context) error {
 	if srv.httpsL != nil {
 		group.Go(func() error {
 			return srv.acceptLoop(gctx, srv.httpsL, srv.cfg.BackendHost, srv.cfg.BackendHTTPSPort)
+		})
+	}
+
+	for index, listener := range srv.extraL {
+		backendPort := srv.cfg.Extra[index].BackendPort
+
+		group.Go(func() error {
+			return srv.acceptLoop(gctx, listener, srv.cfg.BackendHost, backendPort)
 		})
 	}
 
@@ -174,11 +204,20 @@ func (srv *Server) openListeners(ctx context.Context) error {
 		srv.healthL = listener
 	}
 
+	for _, extra := range srv.cfg.Extra {
+		listener, err := listenCfg.Listen(ctx, "tcp", extra.Listen)
+		if err != nil {
+			return errors.Wrapf(err, "listen extra %s", extra.Listen)
+		}
+
+		srv.extraL = append(srv.extraL, listener)
+	}
+
 	return nil
 }
 
 func (srv *Server) closeListeners() {
-	for _, listener := range []net.Listener{srv.httpL, srv.httpsL, srv.healthL} {
+	for _, listener := range append([]net.Listener{srv.httpL, srv.httpsL, srv.healthL}, srv.extraL...) {
 		if listener != nil {
 			_ = listener.Close()
 		}
