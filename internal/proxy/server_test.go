@@ -37,6 +37,7 @@ const (
 	leakTolerance  = 3
 	httpPort       = 80
 	httpsPort      = 443
+	malformedAddr  = "not-a-host:not-a-port"
 )
 
 var v1HeaderTCP4 = regexp.MustCompile(`^PROXY TCP4 (\d+\.\d+\.\d+\.\d+) (\d+\.\d+\.\d+\.\d+) (\d+) (\d+)\r\n$`)
@@ -313,7 +314,7 @@ func TestNew_FailsOnInvalidBindAddress(t *testing.T) {
 	t.Parallel()
 
 	_, err := proxy.New(t.Context(), proxy.Config{
-		HTTPListen:      "not-a-host:not-a-port",
+		HTTPListen:      malformedAddr,
 		BackendHost:     loopback,
 		BackendHTTPPort: httpPort,
 		DialTimeout:     dialTimeout,
@@ -1248,4 +1249,210 @@ func isNetworkClose(err error) bool {
 	return strings.Contains(msg, "use of closed network connection") ||
 		strings.Contains(msg, "connection reset by peer") ||
 		strings.Contains(msg, "broken pipe")
+}
+
+func TestNew_ReleasesEarlierListenersWhenExtraListenerCannotBind(t *testing.T) {
+	t.Parallel()
+
+	occupied, listenErr := net.Listen("tcp", loopback+":0") //nolint:noctx // tests use the simple form
+	if listenErr != nil {
+		t.Fatalf("listen occupied: %v", listenErr)
+	}
+
+	t.Cleanup(func() { _ = occupied.Close() })
+
+	freeExtra := reservedAddr(t)
+	httpAddr := reservedAddr(t)
+
+	_, newErr := proxy.New(t.Context(), proxy.Config{
+		HTTPListen:      httpAddr,
+		BackendHost:     loopback,
+		BackendHTTPPort: httpPort,
+		DialTimeout:     dialTimeout,
+		Extra: []proxy.Forward{
+			{Listen: freeExtra, BackendPort: httpsPort},
+			{Listen: occupied.Addr().String(), BackendPort: httpsPort},
+		},
+	})
+	if newErr == nil {
+		t.Fatal("expected New to fail when an extra listener cannot bind")
+	}
+
+	if !strings.Contains(newErr.Error(), "listen extra "+occupied.Addr().String()) {
+		t.Fatalf("New failed, but not on the occupied extra listener: %v", newErr)
+	}
+
+	for _, addr := range []string{httpAddr, freeExtra} {
+		again, againErr := net.Listen("tcp", addr) //nolint:noctx // tests use the simple form
+		if againErr != nil {
+			t.Errorf("listener %s was not released after the extra listener failed: %v", addr, againErr)
+
+			continue
+		}
+
+		_ = again.Close()
+	}
+}
+
+func TestNew_FailsOnMalformedExtraListenAddress(t *testing.T) {
+	t.Parallel()
+
+	_, err := proxy.New(t.Context(), proxy.Config{
+		HTTPListen:      loopback + ":0",
+		BackendHost:     loopback,
+		BackendHTTPPort: httpPort,
+		DialTimeout:     dialTimeout,
+		Extra:           []proxy.Forward{{Listen: malformedAddr, BackendPort: httpsPort}},
+	})
+	if err == nil {
+		t.Fatal("New with a malformed extra listen address returned nil error")
+	}
+
+	if !strings.Contains(err.Error(), "listen extra "+malformedAddr) {
+		t.Fatalf("New failed, but not on the malformed extra listener: %v", err)
+	}
+}
+
+func TestProxy_ExtraListener_BackendDialFails_ClosesClient(t *testing.T) {
+	t.Parallel()
+
+	_, deadPort := mustSplitHostPort(t, reservedAddr(t))
+	backend, _ := echoBackend(t)
+	_, liveHTTPPort := mustSplitHostPort(t, backend.Addr().String())
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	server := newProxy(t, ctx, proxy.Config{
+		HTTPListen:      loopback + ":0",
+		BackendHost:     loopback,
+		BackendHTTPPort: liveHTTPPort,
+		DialTimeout:     dialTimeout,
+		ShutdownGrace:   shutdownGrace,
+		Extra:           []proxy.Forward{{Listen: loopback + ":0", BackendPort: deadPort}},
+	})
+
+	runProxy(t, ctx, server)
+
+	conn := dialContext(t, ctx, server.ExtraAddrs()[0])
+	defer func() { _ = conn.Close() }()
+
+	_ = conn.SetReadDeadline(time.Now().Add(dialTimeout))
+
+	buf := make([]byte, 1)
+
+	_, readErr := conn.Read(buf)
+	if readErr == nil {
+		t.Fatal("expected the proxy to close the client when the extra backend port is down")
+	}
+
+	if os.IsTimeout(readErr) {
+		t.Fatal("client hung instead of being closed: the extra listener must not fall back to the HTTP backend port")
+	}
+}
+
+func TestProxy_ExtraListener_ContextCancel_StopsAccepting(t *testing.T) {
+	t.Parallel()
+
+	backend, _ := echoBackend(t)
+	_, backendPort := mustSplitHostPort(t, backend.Addr().String())
+
+	ctx, cancel := context.WithCancel(t.Context())
+
+	server := newProxy(t, ctx, proxy.Config{
+		HTTPListen:      loopback + ":0",
+		BackendHost:     loopback,
+		BackendHTTPPort: backendPort,
+		DialTimeout:     dialTimeout,
+		ShutdownGrace:   shutdownGrace,
+		Extra:           []proxy.Forward{{Listen: loopback + ":0", BackendPort: backendPort}},
+	})
+	done := runProxy(t, ctx, server)
+
+	addr := server.ExtraAddrs()[0]
+
+	cancel()
+
+	select {
+	case runErr := <-done:
+		if runErr != nil {
+			t.Errorf("Run returned %v, want nil on cancel", runErr)
+		}
+	case <-time.After(dialTimeout):
+		t.Fatal("Run did not return after context cancel")
+	}
+
+	conn, dialErr := (&net.Dialer{Timeout: settleDelay}).DialContext(t.Context(), "tcp", addr)
+	if dialErr == nil {
+		_ = conn.Close()
+		t.Error("extra listener still accepting after shutdown")
+	}
+}
+
+// TestProxy_ExtraListenersForwardToTheirOwnBackendPorts uses one backend per
+// extra listener, so a listener relaying to the wrong port (another extra's,
+// or the HTTP one) lands on the wrong echo and fails the header check.
+func TestProxy_ExtraListenersForwardToTheirOwnBackendPorts(t *testing.T) {
+	t.Parallel()
+
+	httpBackend, httpHeaders := echoBackend(t)
+	grpcBackend, grpcHeaders := echoBackend(t)
+	altBackend, altHeaders := echoBackend(t)
+
+	_, httpBackendPort := mustSplitHostPort(t, httpBackend.Addr().String())
+	_, grpcBackendPort := mustSplitHostPort(t, grpcBackend.Addr().String())
+	_, altBackendPort := mustSplitHostPort(t, altBackend.Addr().String())
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	server := newProxy(t, ctx, proxy.Config{
+		HTTPListen:      loopback + ":0",
+		BackendHost:     loopback,
+		BackendHTTPPort: httpBackendPort,
+		DialTimeout:     dialTimeout,
+		ShutdownGrace:   shutdownGrace,
+		Extra: []proxy.Forward{
+			{Listen: loopback + ":0", BackendPort: grpcBackendPort},
+			{Listen: loopback + ":0", BackendPort: altBackendPort},
+		},
+	})
+
+	runProxy(t, ctx, server)
+
+	extraAddrs := server.ExtraAddrs()
+	if len(extraAddrs) != 2 {
+		t.Fatalf("ExtraAddrs() = %v, want 2 addresses", extraAddrs)
+	}
+
+	cases := []struct {
+		role    string
+		addr    string
+		headers <-chan string
+	}{
+		{role: "grpc", addr: extraAddrs[0], headers: grpcHeaders},
+		{role: "alt", addr: extraAddrs[1], headers: altHeaders},
+	}
+
+	for _, tt := range cases {
+		got := dialAndEcho(t, ctx, tt.addr, []byte(tt.role))
+		if string(got) != tt.role {
+			t.Errorf("%s echo: got %q, want %q", tt.role, got, tt.role)
+		}
+
+		select {
+		case header := <-tt.headers:
+			if !v1HeaderTCP4.MatchString(header) {
+				t.Errorf("%s PROXY header malformed: %q", tt.role, header)
+			}
+		case <-time.After(dialTimeout):
+			t.Fatalf("%s PROXY header not received on its own backend", tt.role)
+		}
+	}
+
+	select {
+	case header := <-httpHeaders:
+		t.Errorf("HTTP backend received a connection meant for an extra listener: %q", header)
+	default:
+	}
 }
