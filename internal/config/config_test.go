@@ -2,6 +2,7 @@ package config_test
 
 import (
 	"log/slog"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -16,6 +17,10 @@ import (
 const (
 	flagMode                        = "--mode"
 	flagTargetHost                  = "--target-host"
+	flagExtraPorts                  = "--extra-ports"
+	errExtraPortsParse              = "parse --extra-ports"
+	testExtraListenGRPC             = ":9051"
+	testExtraListenAlt              = ":9443"
 	flagExternalDNSProxyIP          = "--external-dns-proxy-ip"
 	flagExternalDNSOutput           = "--external-dns-output"
 	flagExternalDNSAnnotationPrefix = "--external-dns-annotation-prefix"
@@ -1541,5 +1546,95 @@ func TestParseControllerFlags_ExternalDNSMode_RejectsReservedExternalDNSTargetAn
 	})
 	if err == nil {
 		t.Fatal("reserved external-dns target annotation key must fail validation")
+	}
+}
+
+func TestParseProxyFlags_NoExtraPortsByDefault(t *testing.T) {
+	t.Parallel()
+
+	cfg, err := config.ParseProxyFlags([]string{flagTargetHost, testCustomSvcHost})
+	if err != nil {
+		t.Fatalf("ParseProxyFlags: %v", err)
+	}
+
+	if len(cfg.ExtraPorts) != 0 {
+		t.Errorf("ExtraPorts = %v, want none", cfg.ExtraPorts)
+	}
+}
+
+func TestParseProxyFlags_RejectsMalformedExtraPorts(t *testing.T) {
+	t.Parallel()
+
+	for _, raw := range []string{
+		"9051",
+		"9051:",
+		":50051",
+		"grpc:50051",
+		"9051:grpc",
+		"0:50051",
+		"65536:50051",
+		"9051:0",
+		"9051:65536",
+		"-1:50051",
+		"9051:50051:1",
+		"9051:50051,",
+		",9051:50051",
+		"9051:50051,,9443:8443",
+	} {
+		_, err := config.ParseProxyFlags([]string{flagTargetHost, testCustomSvcHost, flagExtraPorts, raw})
+		if err == nil || !strings.Contains(err.Error(), errExtraPortsParse) {
+			t.Errorf("--extra-ports=%q: want an error from the extra-ports parser, got %v", raw, err)
+		}
+	}
+}
+
+func TestParseProxyFlags_RejectsMalformedEnvExtraPorts(t *testing.T) {
+	t.Setenv("OUROBOROS_PROXY_EXTRA_PORTS", "9051")
+
+	_, err := config.ParseProxyFlags([]string{flagTargetHost, testCustomSvcHost})
+	if err == nil || !strings.Contains(err.Error(), errExtraPortsParse) {
+		t.Fatalf("malformed OUROBOROS_PROXY_EXTRA_PORTS must fail in the extra-ports parser, got %v", err)
+	}
+}
+
+func TestParseProxyFlags_ParsesExtraPorts(t *testing.T) {
+	t.Parallel()
+
+	cfg, err := config.ParseProxyFlags([]string{
+		flagTargetHost, testCustomSvcHost,
+		flagExtraPorts, "9051:50051, 9443:8443",
+	})
+	if err != nil {
+		t.Fatalf("ParseProxyFlags: %v", err)
+	}
+
+	want := []config.PortForward{
+		{Listen: testExtraListenGRPC, BackendPort: 50051},
+		{Listen: testExtraListenAlt, BackendPort: 8443},
+	}
+	if !slices.Equal(cfg.ExtraPorts, want) {
+		t.Errorf("ExtraPorts = %v, want %v", cfg.ExtraPorts, want)
+	}
+}
+
+func TestParseProxyFlags_ExtraPortsFlagOverridesEnv(t *testing.T) {
+	t.Setenv("OUROBOROS_PROXY_EXTRA_PORTS", "9051:50051")
+
+	fromEnv, envErr := config.ParseProxyFlags([]string{flagTargetHost, testCustomSvcHost})
+	if envErr != nil {
+		t.Fatalf("ParseProxyFlags: %v", envErr)
+	}
+
+	if !slices.Equal(fromEnv.ExtraPorts, []config.PortForward{{Listen: testExtraListenGRPC, BackendPort: 50051}}) {
+		t.Errorf("ExtraPorts from env = %v", fromEnv.ExtraPorts)
+	}
+
+	fromFlag, flagErr := config.ParseProxyFlags([]string{flagTargetHost, testCustomSvcHost, flagExtraPorts, "9443:8443"})
+	if flagErr != nil {
+		t.Fatalf("ParseProxyFlags: %v", flagErr)
+	}
+
+	if !slices.Equal(fromFlag.ExtraPorts, []config.PortForward{{Listen: testExtraListenAlt, BackendPort: 8443}}) {
+		t.Errorf("ExtraPorts = %v, want only the flag value", fromFlag.ExtraPorts)
 	}
 }
