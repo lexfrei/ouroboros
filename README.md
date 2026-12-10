@@ -11,7 +11,7 @@ When an external load balancer in front of an ingress-controller (typically `ing
 `ouroboros` fixes this with two cooperating components:
 
 1. A **controller** that watches `Ingress` (and optionally Gateway-API `Gateway` + `HTTPRoute` + `GRPCRoute`) and rewrites the `kube-system/coredns` ConfigMap so internal lookups for those hostnames resolve to a small in-cluster proxy.
-2. A **TCP proxy** that listens on 8080/8443, prepends the PROXY-protocol v1 header, and forwards to the real ingress-controller.
+2. A **TCP proxy** that listens on 8080/8443 (plus any `proxy.extraPorts`), prepends the PROXY-protocol v1 header, and forwards to the real ingress-controller.
 
 Both components ship as one binary, dispatched by subcommand.
 
@@ -227,6 +227,19 @@ Service-mode keeps the chart-rendered Services lightweight (`spec.clusterIP: Non
 
 **Multi-ingress-controller caveat.** Clusters running two ingress controllers (one with PROXY-protocol, one without) need to scope ouroboros to the PROXY-protocol one — otherwise every hostname is rewritten and traffic for the other controller's hosts hits a 404. Set `controller.ingressClass=<class>` (and `controller.gatewayClass=<class>` for Gateway-API) to filter sources. Ingresses without an explicit `spec.ingressClassName` are dropped under the filter — they are ambiguous, and silently hairpinning them via the wrong controller is the failure mode this knob exists to prevent.
 
+**Non-standard ports caveat.** The rewrite works per hostname, not per port, and the proxy relays only 80 and 443 by default. A hairpinned hostname that is also served on another port (gRPC on 50051, a TLS passthrough listener on 8443) becomes unreachable on that port from inside the cluster unless the proxy relays it too. List such ports under `proxy.extraPorts`; the backend port must accept PROXY protocol v1, like the 80/443 ones:
+
+```yaml
+proxy:
+  extraPorts:
+    - name: grpc
+      port: 50051          # Service port clients dial
+      # targetPort: 50051  # backend Service port, defaults to port
+      # containerPort: 50051  # port the proxy binds in the pod, defaults to port
+```
+
+The chart passes the entries to the proxy as `--extra-ports=<containerPort>:<targetPort>,...`. The proxy already binds 8080, 8443 and 8081 in the pod, so a port that matches one of them, like a passthrough listener on 8443, needs its own `containerPort`; the chart refuses to render otherwise. Set `containerPort` above 1023 when the pod is not allowed to bind privileged ports.
+
 ### RBAC matrix (operator-facing)
 
 The chart suppresses the Role belonging to the *other* modes — operators running `external-dns` mode never see kube-system manifests, which is the frequent ask from managed-cluster users.
@@ -322,6 +335,7 @@ Both subcommands accept flags **and** env vars (flags override env, env override
 | `--dial-timeout`      | `OUROBOROS_PROXY_DIAL_TIMEOUT`       | `5s`                                                 |
 | `--ready-timeout`     | `OUROBOROS_PROXY_READY_TIMEOUT`      | `2s`                                                 |
 | `--shutdown-grace`    | `OUROBOROS_PROXY_SHUTDOWN_GRACE`     | `30s`                                                |
+| `--extra-ports`       | `OUROBOROS_PROXY_EXTRA_PORTS`        | *(empty)*                                            |
 
 #### Readiness diagnostics
 
