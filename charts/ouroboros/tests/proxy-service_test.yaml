@@ -50,3 +50,27 @@ tests:
     asserts:
       - hasDocuments:
           count: 0
+
+  - it: exposes only http and https when proxy.extraPorts is empty
+    template: proxy-service.yaml
+    asserts:
+      - lengthEqual:
+          path: spec.ports
+          count: 2
+
+  - it: exposes each extra port on its port, targeting the named container port
+    template: proxy-service.yaml
+    set:
+      proxy.extraPorts:
+        - name: grpc
+          port: 50051
+          containerPort: 9051
+          targetPort: 8051
+    asserts:
+      - contains:
+          path: spec.ports
+          content:
+            name: grpc
+            port: 50051
+            targetPort: grpc
+            protocol: TCP

@@ -129,3 +129,149 @@ tests:
       - contains:
           path: spec.template.spec.containers[0].args
           content: --target-https-port=8443
+
+  - it: renders no --extra-ports flag when proxy.extraPorts is empty
+    template: proxy-deployment.yaml
+    asserts:
+      - notContains:
+          path: spec.template.spec.containers[0].args
+          content: --extra-ports=
+      - lengthEqual:
+          path: spec.template.spec.containers[0].ports
+          count: 3
+
+  - it: fails when a proxy.extraPorts entry has no name
+    template: proxy-deployment.yaml
+    set:
+      proxy.extraPorts:
+        - port: 50051
+    asserts:
+      - failedTemplate:
+          errorPattern: "proxy.extraPorts\\[\\].name is required"
+
+  - it: fails when a proxy.extraPorts entry has no port
+    template: proxy-deployment.yaml
+    set:
+      proxy.extraPorts:
+        - name: grpc
+    asserts:
+      - failedTemplate:
+          errorPattern: "proxy.extraPorts\\[\\].port is required"
+
+  - it: defaults containerPort and targetPort of an extra port to its port
+    template: proxy-deployment.yaml
+    set:
+      proxy.extraPorts:
+        - name: grpc
+          port: 50051
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --extra-ports=50051:50051
+      - contains:
+          path: spec.template.spec.containers[0].ports
+          content:
+            name: grpc
+            containerPort: 50051
+            protocol: TCP
+
+  - it: joins containerPort:targetPort pairs of every extra port into --extra-ports
+    template: proxy-deployment.yaml
+    set:
+      proxy.extraPorts:
+        - name: grpc
+          port: 50051
+          containerPort: 9051
+        - name: dot
+          port: 853
+          containerPort: 8853
+          targetPort: 8853
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --extra-ports=9051:50051,8853:8853
+      - contains:
+          path: spec.template.spec.containers[0].ports
+          content:
+            name: dot
+            containerPort: 8853
+            protocol: TCP
+
+  - it: fails when an extra port defaults its containerPort onto the proxy's own 8443
+    template: proxy-deployment.yaml
+    set:
+      proxy.extraPorts:
+        - name: passthrough
+          port: 8443
+    asserts:
+      - failedTemplate:
+          errorPattern: "containerPort 8443 is already used by https"
+
+  - it: fails when an extra port sets containerPort to the health port
+    template: proxy-deployment.yaml
+    set:
+      proxy.extraPorts:
+        - name: grpc
+          port: 50051
+          containerPort: 8081
+    asserts:
+      - failedTemplate:
+          errorPattern: "containerPort 8081 is already used by health"
+
+  - it: fails when two extra ports end up on the same containerPort
+    template: proxy-deployment.yaml
+    set:
+      proxy.extraPorts:
+        - name: first
+          port: 9051
+        - name: second
+          port: 50051
+          containerPort: 9051
+    asserts:
+      - failedTemplate:
+          errorPattern: "containerPort 9051 is already used by first"
+
+  - it: fails when targetPort is not a port number
+    template: proxy-deployment.yaml
+    set:
+      proxy.extraPorts:
+        - name: grpc
+          port: 50051
+          targetPort: grpc
+    asserts:
+      - failedTemplate:
+          errorPattern: "targetPort must be a port number"
+
+  - it: renders a passthrough extra port on 8443 once containerPort moves it off the proxy's own port
+    template: proxy-deployment.yaml
+    set:
+      proxy.extraPorts:
+        - name: passthrough
+          port: 8443
+          containerPort: 9443
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --extra-ports=9443:8443
+
+  - it: fails when targetPort is above 65535
+    template: proxy-deployment.yaml
+    set:
+      proxy.extraPorts:
+        - name: grpc
+          port: 50051
+          targetPort: 70000
+    asserts:
+      - failedTemplate:
+          errorPattern: "targetPort must be a port number in 1-65535"
+
+  - it: fails when targetPort is the string "0"
+    template: proxy-deployment.yaml
+    set:
+      proxy.extraPorts:
+        - name: grpc
+          port: 50051
+          targetPort: "0"
+    asserts:
+      - failedTemplate:
+          errorPattern: "targetPort must be a port number in 1-65535"

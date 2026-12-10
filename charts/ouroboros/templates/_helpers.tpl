@@ -175,6 +175,32 @@ etc-hosts
 {{- end }}
 
 {{/*
+Value of the proxy --extra-ports flag: containerPort:targetPort for every
+proxy.extraPorts entry, both defaulting to port. The API server accepts a
+repeated containerPort, so a collision would only surface as a bind error
+in a crash-looping pod; fail rendering instead.
+*/}}
+{{- define "ouroboros.proxyExtraPorts" -}}
+{{- $pairs := list -}}
+{{- $taken := dict "8080" "http" "8443" "https" "8081" "health" -}}
+{{- range .Values.proxy.extraPorts -}}
+{{- $name := required "proxy.extraPorts[].name is required" .name -}}
+{{- $port := required "proxy.extraPorts[].port is required" .port -}}
+{{- $container := printf "%v" (default $port .containerPort) -}}
+{{- $target := printf "%v" (default $port .targetPort) -}}
+{{- if or (not (regexMatch "^[0-9]+$" $target)) (lt (atoi $target) 1) (gt (atoi $target) 65535) -}}
+{{- fail (printf "proxy.extraPorts %s: targetPort must be a port number in 1-65535 of the backend Service, got %q" $name $target) -}}
+{{- end -}}
+{{- if hasKey $taken $container -}}
+{{- fail (printf "proxy.extraPorts %s: containerPort %s is already used by %s; set containerPort to a free port" $name $container (get $taken $container)) -}}
+{{- end -}}
+{{- $_ := set $taken $container $name -}}
+{{- $pairs = append $pairs (printf "%s:%s" $container $target) -}}
+{{- end -}}
+{{- join "," $pairs -}}
+{{- end }}
+
+{{/*
 Namespace where DNSEndpoint CRs are written. Operator override wins;
 default is the release namespace.
 */}}
