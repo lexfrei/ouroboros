@@ -464,7 +464,7 @@ spec:
           emptyDir: {}
       containers:
         - name: cleanup
-          image: "mirror.gcr.io/alpine/kubectl:1.37.4"
+          image: "mirror.gcr.io/alpine/kubectl:1.38.0"
           imagePullPolicy: IfNotPresent
           securityContext:
             allowPrivilegeEscalation: false
